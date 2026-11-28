@@ -53,9 +53,6 @@ class App:
     def build(self):
         main = ttk.Frame(self.root, padding=16)
         main.pack(fill="both", expand=True)
-        ttk.Label(main, text="册子扫描拆分", font=("TkDefaultFont", 17, "bold")).pack(anchor="w")
-        ttk.Label(main, text="按第 1 张正面、背面、第 2 张正面、背面……添加扫描。程序沿竖直中线拆成左右两页。").pack(
-            anchor="w", pady=(4, 12))
 
         body = ttk.Panedwindow(main, orient="horizontal")
         body.pack(fill="both", expand=True)
