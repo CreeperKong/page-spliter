@@ -2,12 +2,48 @@
 
 这是一个 Python / Tkinter 桌面工具，用于拆分从中间装订的册子扫描件。每个扫描面从中线分成左右两页，按阅读顺序编号。奇数宽度时，中间多出的 1 列像素归右页。
 
-## 运行
+## 系统依赖
 
-```bat
+需要 **Python 3.12 或更高版本**、该解释器的 **Tkinter（Tcl/Tk）** 和 **venv / pip**。推荐 Python 3.13。程序需要桌面图形会话，可用所选解释器运行 `python -m tkinter`（或 `python3 -m tkinter`）确认 Tk 能打开窗口。[Python Tkinter 文档](https://docs.python.org/3.13/library/tkinter.html)
+
+| 系统 | 安装要求 | 「打开输出文件夹」用到的系统功能 |
+| --- | --- | --- |
+| Windows | 安装包含 Tcl/Tk 的 Python，确保终端可以运行 `python` | 通过 Python 的 `os.startfile` 调用系统文件管理器 |
+| macOS | 使用包含 Tkinter 的 Python，例如 python.org 的安装包 | macOS 自带的 `open` 命令 |
+| Linux | 安装与所选 Python 版本匹配的 Tkinter 和 venv。使用 X11 桌面或有 XWayland 的 Wayland 桌面 | `xdg-open`，由 `xdg-utils` 提供。仅此按钮需要该命令 |
+
+图像编解码、PDF 读写和拖放依赖均通过 [requirements.txt](requirements.txt) 安装到虚拟环境。拆分与导出无需安装 FFmpeg、ImageMagick、Ghostscript、Poppler 或 `jbig2` 命令。
+
+## 安装与运行
+
+在项目目录中执行以下命令。
+
+### Windows（PowerShell）
+
+```powershell
 python -m venv .venv
-pip install -r requirements.txt
-pythonw app.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
+```
+
+如需隐藏控制台，可用 `.\.venv\Scripts\pythonw.exe app.py` 启动。
+
+### macOS / Linux
+
+如果 Debian 或 Ubuntu 的系统 `python3` 已达到 3.12，可通过以下命令补齐模块。使用另行安装的 Python 时，请选用与该解释器匹配的 Tcl/Tk 和 venv。
+
+```bash
+sudo apt install python3-tk python3-venv
+# 如需在 Linux 界面打开输出文件夹，且系统没有 xdg-open
+sudo apt install xdg-utils
+```
+
+安装 Python 和 Tkinter 后，在 macOS 或 Linux 上创建虚拟环境并运行。
+
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python app.py
 ```
 
 ## 使用方法

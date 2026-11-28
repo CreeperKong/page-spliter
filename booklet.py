@@ -24,7 +24,7 @@ pillow_heif.register_heif_opener()
 
 INPUT_EXTENSIONS = (".jpg", ".jpeg", ".jpe", ".png", ".tif", ".tiff", ".pdf", ".avif",
                     ".heif", ".heic", ".hif", ".jp2", ".j2k", ".j2c", ".jpc", ".jpx", ".jxl", ".bmp", ".dib")
-DEFAULT_DPI = (300, 300)
+DEFAULT_DPI = (600, 600)
 DEFAULT_PDF_RENDER_DPI = 600
 JPEG_EXTENSIONS = {".jpg", ".jpeg", ".jpe"}
 
