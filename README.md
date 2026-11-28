@@ -2,17 +2,13 @@
 
 这是一个 Python / Tkinter 桌面工具，用于拆分从中间装订的册子扫描件。每个扫描面从中线分成左右两页，按阅读顺序编号。奇数宽度时，中间多出的 1 列像素归右页。
 
-## Windows 运行
+## 运行
 
-推荐使用 64 位 Python 3.13。在项目目录打开 PowerShell，执行：
-
-```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe app.py
+```bat
+python -m venv .venv
+pip install -r requirements.txt
+pythonw app.py
 ```
-
-PyPI 的 Windows x64 安装包包含所需的编解码器。Windows 上的 Tkinter 随 python.org 的 Python 安装程序提供。
 
 ## 使用方法
 
