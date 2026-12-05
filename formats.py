@@ -6,7 +6,7 @@ from pathlib import Path
 
 import imagecodecs
 import numpy as np
-from PIL import Image, ImageCms
+from PIL import Image, ImageChops, ImageCms
 from PIL.TiffImagePlugin import IFDRational
 
 
@@ -36,6 +36,7 @@ class Setting:
 
 
 SUBSAMPLING = ("4:4:4", "4:2:2", "4:2:0")
+SCAN_COLOR_MODES = ("自动识别灰阶", "保留原色彩模式", "统一为 8 位灰阶")
 TIFF_CODECS = {
     "LZW（无损）": "tiff_lzw",
     "Deflate（无损）": "tiff_adobe_deflate",
@@ -67,6 +68,7 @@ PDF_STREAM_MODES = {
     **dict.fromkeys(PDF_FAX_CODECS, ".png"),
 }
 PDF_PREDICTORS = {
+    "自动（灰阶优化）": 0,
     "无": 1,
     "TIFF 水平差分": 2,
     "PNG None": 10,
@@ -103,7 +105,7 @@ FORMATS = {
         Setting("quality", "JPEG 质量", 95, bounds=(1, 100), when=JPEG_TIFF),
         Setting("threshold", "黑白阈值", 128, bounds=(0, 255),
                 when=("compression", *(name for name, key in TIFF_CODECS.items() if key in TIFF_FAX))),
-        Setting("predictor", "水平差分预测", False,
+        Setting("predictor", "水平差分预测", "自动", ("自动", "关闭", "开启"),
                 when=("compression", "LZW（无损）", "Deflate（无损）", "LZMA（无损）")),
         Setting("big_tiff", "BigTIFF（支持超过 4 GiB）", False, when=("compression", "不压缩")),
     )),
@@ -127,7 +129,7 @@ FORMATS = {
         Setting("mct", "JP2 多分量颜色变换（RGB）", True, when=("mode", "JP2（无损）", "JP2（有损）")),
         Setting("plt", "JP2 写入数据包长度（PLT）", False, when=("mode", "JP2（无损）", "JP2（有损）")),
         Setting("compress_level", "Deflate 压缩等级", 6, bounds=(0, 9), when=("mode", "Deflate（无损）")),
-        Setting("stream_predictor", "预测滤波", "无", tuple(PDF_PREDICTORS),
+        Setting("stream_predictor", "预测滤波", "自动（灰阶优化）", tuple(PDF_PREDICTORS),
                 when=("mode", "Deflate（无损）", "LZW（无损）")),
         Setting("threshold", "黑白阈值", 128, bounds=(0, 255), when=("mode", *PDF_FAX_CODECS)),
         Setting("dpi", "页面 DPI（0 跟随原图）", 0, bounds=(0, 2400)),
@@ -137,8 +139,8 @@ FORMATS = {
         Setting("quality", "质量", 85, bounds=(1, 100), when=LOSSY),
         Setting("subsampling", "色度抽样", "4:4:4", SUBSAMPLING, when=LOSSY),
         Setting("speed", "编码速度（0 慢，10 快）", 6, bounds=(0, 10)),
-        Setting("tile_rows", "分块行数的 log₂", 0, bounds=(0, 6), when=LOSSY),
-        Setting("tile_cols", "分块列数的 log₂", 0, bounds=(0, 6), when=LOSSY),
+        Setting("tile_rows", "分块行数的 log₂", 0, bounds=(0, 6)),
+        Setting("tile_cols", "分块列数的 log₂", 0, bounds=(0, 6)),
     )),
     "HEIF": (".heic", (
         Setting("mode", "压缩模式", "无损", ("无损", "有损")),
@@ -167,7 +169,8 @@ FORMATS = {
         Setting("usecontainer", "使用 JPEG XL 容器", True),
     )),
     "BMP": (".bmp", (
-        Setting("colors", "像素格式（不压缩）", "24 位 RGB", ("24 位 RGB", "8 位灰度", "8 位索引色", "1 位黑白")),
+        Setting("colors", "像素格式（不压缩）", "自动",
+                ("自动", "24 位 RGB", "8 位灰度", "8 位索引色", "1 位黑白")),
         Setting("palette", "最大调色板颜色数", 256, bounds=(2, 256), when=("colors", "8 位索引色")),
         Setting("threshold", "黑白阈值", 128, bounds=(0, 255), when=("colors", "1 位黑白")),
     )),
@@ -200,7 +203,8 @@ def has_alpha(image):
 def white_background(image):
     if has_alpha(image):
         rgba = image.convert("RGBA")
-        return Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+        mode = "L" if image.mode in ("1", "L", "LA") else "RGB"
+        return Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert(mode)
     return image
 
 
@@ -210,7 +214,45 @@ def grayscale(image):
     return white_background(image).convert("L")
 
 
+def binary_palette(image):
+    if image.mode == "P":
+        palette = image.getpalette("RGB")
+        if palette and len(palette) == 6 and image.getextrema()[1] <= 1:
+            return palette
+    return None
+
+
+def scan_color(image, mode):
+    if mode == SCAN_COLOR_MODES[2]:
+        image = keep_gray_or_srgb(image)
+        return image.convert("LA") if has_alpha(image) else grayscale(image)
+    if mode != SCAN_COLOR_MODES[0] or image.info.get("icc_profile"):
+        return image
+    if image.mode == "P":
+        two_colors = binary_palette(image)
+        if two_colors:
+            if not has_alpha(image) and {tuple(two_colors[:3]), tuple(two_colors[3:])} == {(0, 0, 0), (255, 255, 255)}:
+                return image.convert("1", dither=Image.Dither.NONE)
+            return image
+        palette = image.getpalette("RGB")
+        entries = [palette[index * 3:index * 3 + 3]
+                   for index, count in enumerate(image.histogram()) if count] if palette else []
+        if entries and all(len(rgb) == 3 and rgb[0] == rgb[1] == rgb[2] for rgb in entries):
+            return image.convert("LA" if has_alpha(image) else "L")
+    elif image.mode in ("RGB", "RGBA"):
+        red = image.getchannel("R")
+        if all(ImageChops.difference(red, image.getchannel(band)).getbbox() is None for band in ("G", "B")):
+            if has_alpha(image):
+                gray = image.convert("LA")
+                gray.info.pop("transparency", None)
+                return gray
+            return red
+    return image
+
+
 def bilevel(image, threshold):
+    if image.mode == "1" and not has_alpha(image):
+        return image
     return grayscale(image).point([255 if i >= threshold else 0 for i in range(256)], "1")
 
 
@@ -227,6 +269,10 @@ def to_srgb(image):
     if alpha is not None:
         rgb.putalpha(alpha)
     return rgb
+
+
+def keep_gray_or_srgb(image):
+    return image if image.mode in ("1", "L", "LA") or image.mode.startswith("I;16") else to_srgb(image)
 
 
 def jpeg_image(image):
@@ -255,7 +301,9 @@ def jpeg_file_parameters(options, image):
     kwargs = jpeg_parameters(options)
     kwargs.update(optimize=options["optimize"], progressive=options["progressive"],
                   restart_marker_rows=options["restart_marker_rows"])
-    if options["rgb"] and image.mode == "RGB":
+    if image.mode == "L":
+        kwargs.pop("subsampling", None)
+    elif options["rgb"] and image.mode == "RGB":
         kwargs["keep_rgb"] = True
     return kwargs
 
@@ -288,9 +336,26 @@ def metadata(source, image, dpi, *, profile=True):
     return result
 
 
+def compression_sample(image):
+    width, height = min(512, image.width), min(128, image.height)
+    left, top = (image.width - width) // 2, (image.height - height) // 2
+    return image.crop((left, top, left + width, top + height))
+
+
+def tiff_gray_predictor(image, compression):
+    sample = compression_sample(image)
+    sizes = []
+    for predictor in (1, 2):
+        with BytesIO() as buffer:
+            sample.save(buffer, "TIFF", compression=compression, tiffinfo={317: predictor})
+            sizes.append(buffer.tell())
+    return sizes[1] < sizes[0]
+
+
 def _save_tiff(source, path, options, dpi):
     compression = TIFF_CODECS[options["compression"]]
     image = source
+    palette = None
     if compression == "jpeg":
         image = jpeg_image(image)
     elif compression in TIFF_FAX:
@@ -301,49 +366,72 @@ def _save_tiff(source, path, options, dpi):
         image = image.convert("RGBA")
     elif image.mode == "LAB":
         image = to_srgb(image).convert("RGB")
+    else:
+        palette = binary_palette(image)
+        if palette:
+            image = Image.fromarray(np.asarray(image) != 0)
     kwargs = {"compression": compression, "big_tiff": options.get("big_tiff", False)}
     if compression == "jpeg":
         kwargs["quality"] = options["quality"]
-    if options.get("predictor") and image.mode not in ("1", "F"):
+    predictor = options.get("predictor")
+    if image.mode not in ("1", "F") and (predictor in ("开启", True) or
+            (predictor == "自动" and image.mode == "L" and tiff_gray_predictor(image, compression))):
         kwargs["tiffinfo"] = {317: 2}
-    image.save(path, "TIFF", **kwargs, **metadata(source, image, dpi))
+    if palette:
+        color_map = tuple(palette[index] * 257 for index in (0, 3, 1, 4, 2, 5))
+        kwargs["tiffinfo"] = {262: 3, 320: color_map}
+    image.save(path, "TIFF", **kwargs, **metadata(source, source if palette else image, dpi))
 
 
 def _save_png(source, path, options, dpi):
     image = source
     colors = options["colors"]
     if colors == "灰度":
-        image = grayscale(to_srgb(image))
+        image = grayscale(keep_gray_or_srgb(image))
     elif colors == "黑白":
-        image = bilevel(to_srgb(image), options["threshold"])
+        image = bilevel(keep_gray_or_srgb(image), options["threshold"])
     elif colors == "索引色":
         image = rgb_image(image).quantize(colors=options["palette"])
     elif image.mode == "I;16N":
         image = Image.fromarray(np.asarray(image, dtype=np.uint16))
     elif image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"):
         image = rgb_image(image)
-    image.save(path, "PNG", compress_level=options.get("compress_level", 9),
+    png_options = {"bits": 1} if colors == "保留" and binary_palette(image) else {}
+    image.save(path, "PNG", compress_level=options.get("compress_level", 9), **png_options,
                optimize=options["optimize"], **metadata(source, image, dpi, profile=colors == "保留"))
 
 
+def mono_or_color_image(source):
+    if source.mode == "LA" or (source.mode in ("1", "L") and has_alpha(source)):
+        return source.convert("LA")
+    if source.mode in ("1", "L") or source.mode.startswith("I;16"):
+        return grayscale(source)
+    return rgb_image(source)
+
+
 def _save_avif(source, path, options):
-    image = rgb_image(source)
+    image = mono_or_color_image(source)
     profile = metadata(source, image, None).get("icc_profile")
-    if options["mode"] == "无损":
+    lossless = options["mode"] == "无损"
+    monochrome = image.mode in ("L", "LA")
+    if lossless or monochrome:
         path.write_bytes(imagecodecs.avif_encode(
-            np.asarray(image), level=100, speed=options["speed"],
-            matrix=imagecodecs.AVIF.MATRIX_COEFFICIENTS.IDENTITY,
-            pixelformat=imagecodecs.AVIF.PIXEL_FORMAT.YUV444, iccprofile=profile))
+            np.asarray(image), level=100 if lossless else options["quality"], speed=options["speed"],
+            tilelog2=(options["tile_cols"], options["tile_rows"]),
+            matrix=None if monochrome else imagecodecs.AVIF.MATRIX_COEFFICIENTS.IDENTITY,
+            iccprofile=profile))
     else:
         image.save(path, "AVIF", **jpeg_parameters(options), speed=options["speed"],
                    tile_rows=options["tile_rows"], tile_cols=options["tile_cols"], icc_profile=profile)
 
 
 def _save_heif(source, path, options):
-    image = rgb_image(source)
+    image = mono_or_color_image(source)
     kwargs = ({"quality": -1, "chroma": 444, "matrix_coefficients": 0}
               if options["mode"] == "无损"
               else {"quality": options["quality"], "subsampling": options["subsampling"]})
+    if image.mode in ("L", "LA"):
+        kwargs = {"quality": kwargs["quality"]}
     # The source page has already been oriented. Drop container transforms and EXIF.
     profile = metadata(source, image, None).get("icc_profile")
     clean = image.copy()
@@ -375,8 +463,11 @@ def _save_jp2(image, path, options):
 
 
 def _save_jxl(image, path, options):
-    image = to_srgb(image)
-    if image.mode.startswith("I;16"):
+    image = keep_gray_or_srgb(image)
+    monochrome = image.mode == "1" and options["mode"] == "无损"
+    if monochrome:
+        data = np.asarray(image, dtype=np.uint8)
+    elif image.mode.startswith("I;16"):
         data = np.asarray(image, dtype=np.uint16)
     else:
         if image.mode not in ("L", "LA", "RGB", "RGBA"):
@@ -386,21 +477,30 @@ def _save_jxl(image, path, options):
         data, lossless=options["mode"] == "无损", level=options.get("quality"),
         distance=options.get("distance"), effort=options["effort"],
         decodingspeed=options["decodingspeed"], usecontainer=options["usecontainer"],
-        transfer="SRGB", numthreads=0))
+        bitspersample=1 if monochrome else None, transfer="SRGB", numthreads=0))
 
 
 def _save_bmp(image, path, options, dpi):
     if image.mode.startswith("I;16"):
         image = grayscale(image)
-    image = white_background(to_srgb(image))
     colors = options["colors"]
+    palette = binary_palette(image) if colors == "自动" and not has_alpha(image) else None
+    if palette:
+        Image.fromarray(np.asarray(image) != 0).save(path, "BMP", dpi=dpi)
+        with path.open("r+b") as stream:
+            # Pillow writes a 14-byte BMP header and 40-byte BITMAPINFOHEADER.
+            stream.seek(14 + 40)
+            stream.write(bytes((palette[2], palette[1], palette[0], 0,
+                                palette[5], palette[4], palette[3], 0)))
+        return
+    image = white_background(keep_gray_or_srgb(image))
     if colors == "1 位黑白":
         image = bilevel(image, options["threshold"])
     elif colors == "8 位灰度":
         image = grayscale(image)
     elif colors == "8 位索引色":
         image = image.convert("RGB").quantize(colors=options["palette"])
-    else:
+    elif colors == "24 位 RGB" or image.mode not in ("1", "L"):
         image = image.convert("RGB")
     image.save(path, "BMP", dpi=dpi)
 
@@ -425,12 +525,14 @@ def save_page(image: Image.Image, path: Path, format_name, options, dpi):
     elif format_name == "PDF":
         mode = options["mode"]
         if mode in PDF_FAX_CODECS:
-            bilevel(to_srgb(image), options["threshold"]).save(path, "PNG")
+            bilevel(keep_gray_or_srgb(image), options["threshold"]).save(path, "PNG")
             return
         if mode != "JPEG（有损）" and image.mode.startswith("I;16"):
             pixels = Image.fromarray(np.asarray(image, dtype=np.uint16))
+        elif PDF_STREAM_MODES[mode] == ".png" and image.mode == "1" and not has_alpha(image):
+            pixels = image
         else:
-            pixels = jpeg_image(to_srgb(image))
+            pixels = jpeg_image(keep_gray_or_srgb(image))
         if pixels.mode == "CMYK":
             pixels = pixels.convert("RGB")
         if PDF_STREAM_MODES[mode] == ".jp2":

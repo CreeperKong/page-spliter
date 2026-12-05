@@ -10,7 +10,7 @@ from PIL import Image
 import pymupdf
 
 from booklet import Cancelled, Job, existing_output_identity, read_sides, run_job
-from formats import FORMATS, PDF_PREDICTORS, TIFF_CODECS
+from formats import FORMATS, PDF_FAX_CODECS, PDF_PREDICTORS, SCAN_COLOR_MODES, TIFF_CODECS
 
 
 class BookletTests(unittest.TestCase):
@@ -186,6 +186,79 @@ class BookletTests(unittest.TestCase):
                 output = result / "001.jpg"
                 self.assertIn(b"\xff\xc3", output.read_bytes()[:128])
                 np.testing.assert_array_equal(np.asarray(next(read_sides(output, 300))), data[:, 35:])
+
+    def test_256_levels_survive_gray_exports(self):
+        ramp = np.tile(np.arange(256, dtype=np.uint8), (45, 2))
+        gray = Image.fromarray(ramp)
+        source = self.root / "gray-in-rgb.png"
+        gray.convert("RGB").save(source)
+        for format_name in FORMATS:
+            with self.subTest(format_name=format_name):
+                options = {"mode": "无损"} if format_name == "JPEG" else {}
+                target, _ = run_job(Job((source,), self.root, format_name, format_name, options))
+                if format_name == "PDF":
+                    with pymupdf.open(target) as document:
+                        image = document[0].get_images()[0]
+                        self.assertEqual((image[4], image[5]), (8, "DeviceGray"))
+                        self.assertEqual(document.xref_stream(image[0]), ramp[:, 256:].tobytes())
+                    continue
+                path = target if target.is_file() else sorted(target.iterdir())[0]
+                result = next(read_sides(path, 72))
+                self.assertEqual(result.mode, "L")
+                np.testing.assert_array_equal(np.asarray(result), ramp[:, 256:])
+
+    def test_binary_scans_stay_one_bit(self):
+        bitmap = np.random.default_rng(31).random((45, 131)) > 0.6
+        source = self.root / "binary.png"
+        Image.fromarray(bitmap).save(source)
+        expected = bitmap[:, 65:]
+        for format_name in ("BMP", "PNG", "TIFF", "JXL"):
+            with self.subTest(format_name=format_name):
+                output, _ = run_job(Job((source,), self.root, format_name, format_name, {}))
+                path = output if output.is_file() else sorted(output.iterdir())[0]
+                result = next(read_sides(path, 72))
+                self.assertEqual(result.mode, "1")
+                np.testing.assert_array_equal(np.asarray(result), expected)
+        cases = [(mode, "无") for mode in ("LZW（无损）", "RunLength（无损）", "不压缩", *PDF_FAX_CODECS)]
+        cases.extend(("Deflate（无损）", predictor) for predictor in PDF_PREDICTORS)
+        for index, (mode, predictor) in enumerate(cases):
+            with self.subTest(mode=mode, predictor=predictor):
+                options = {"mode": mode, "dpi": 72, "stream_predictor": predictor, "threshold": 0}
+                path, _ = run_job(Job((source,), self.root, f"binary-{index}", "PDF", options))
+                with pymupdf.open(path) as document:
+                    self.assertEqual(document[0].get_images()[0][4:6], (1, "DeviceGray"))
+                    pix = document[0].get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
+                    np.testing.assert_array_equal(np.frombuffer(pix.samples, np.uint8).reshape(expected.shape),
+                                                  expected.astype(np.uint8) * 255)
+
+    def test_two_color_indexed_images_keep_the_palette_and_bit_depth(self):
+        data = np.random.default_rng(32).integers(0, 2, (45, 127), dtype=np.uint8)
+        source = self.root / "双色.png"
+        image = Image.frombytes("P", (127, 45), data.tobytes())
+        image.putpalette([250, 80, 10, 20, 75, 205])
+        image.save(source, bits=1)
+        expected = np.asarray(image.convert("RGB"))[:, 63:]
+        for format_name in ("BMP", "PNG", "TIFF"):
+            with self.subTest(format_name=format_name):
+                result, _ = run_job(Job((source,), self.root, format_name, format_name, {}))
+                path = result if result.is_file() else sorted(result.iterdir())[0]
+                with Image.open(path) as output:
+                    np.testing.assert_array_equal(np.asarray(output.convert("RGB")), expected)
+                    if format_name == "TIFF":
+                        self.assertEqual(output.tag_v2[258], (1,))
+                    else:
+                        header = path.read_bytes()[:30]
+                        bits = header[24] if format_name == "PNG" else int.from_bytes(header[28:30], "little")
+                        self.assertEqual(bits, 1)
+
+    def test_force_grayscale_and_preserve_rgb(self):
+        source = self.root / "color.png"
+        Image.new("RGB", (129, 65), "#2c548a").save(source)
+        gray, _ = run_job(Job((source,), self.root, "gray", "PNG", {}, color_mode=SCAN_COLOR_MODES[2]))
+        self.assertEqual(next(read_sides(gray / "001.png", 72)).mode, "L")
+        Image.new("RGB", (129, 65), "#808080").save(source)
+        color, _ = run_job(Job((source,), self.root, "preserved", "PNG", {}, color_mode=SCAN_COLOR_MODES[1]))
+        self.assertEqual(next(read_sides(color / "001.png", 72)).mode, "RGB")
 
     def test_cancel_discards_partial_output(self):
         cancel = Event()

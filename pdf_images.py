@@ -8,7 +8,7 @@ import imagecodecs
 import numpy as np
 from PIL import Image
 
-from formats import PDF_FAX_CODECS, PDF_PREDICTORS
+from formats import PDF_FAX_CODECS, PDF_PREDICTORS, compression_sample
 
 
 def fax_data(image, codec):
@@ -45,7 +45,12 @@ def png_filtered_stream(image, predictor, level):
     # A PNG's IDAT stream is already a PDF-compatible zlib stream with one
     # filter byte per row. Ask libpng to generate the requested row filters.
     filter_mask = 1 << (predictor - 7) if predictor < 15 else imagecodecs.PNG.FILTER.ALL
-    png = imagecodecs.png_encode(np.asarray(image), level=level, filter=filter_mask)
+    if image.mode == "1":
+        # PNG filters operate on packed bytes for sub-byte images.
+        data = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(image.height, -1)
+    else:
+        data = np.asarray(image)
+    png = imagecodecs.png_encode(data, level=level, filter=filter_mask)
     chunks = []
     offset = 8  # PNG signature
     while offset < len(png):
@@ -57,9 +62,13 @@ def png_filtered_stream(image, predictor, level):
 
 
 def pdf_samples(image, bits, horizontal_difference=False):
-    if bits == 8 and not horizontal_difference:
+    if bits != 16 and not horizontal_difference:
         return image.tobytes()
     data = np.asarray(image)
+    if bits == 1:
+        delta = data.copy()
+        delta[:, 1:] = data[:, 1:] ^ data[:, :-1]
+        return np.packbits(delta, axis=1).tobytes()
     if horizontal_difference:
         data = imagecodecs.delta_encode(data, axis=1)
     if bits == 16:
@@ -67,20 +76,27 @@ def pdf_samples(image, bits, horizontal_difference=False):
     return data.tobytes()
 
 
+def encode_pixels(image, bits, predictor, level):
+    if predictor >= 10:
+        png_data = png_filtered_stream(image, predictor, level if level is not None else 0)
+        return png_data if level is not None else imagecodecs.lzw_encode(decompress(png_data))
+    pixels = pdf_samples(image, bits, horizontal_difference=predictor == 2)
+    return compress(pixels, level) if level is not None else imagecodecs.lzw_encode(pixels)
+
+
 def compressed_pixels(image, options, bits):
     predictor = PDF_PREDICTORS[options["stream_predictor"]]
+    level = options.get("compress_level")
+    if predictor == 0:
+        predictor = 1
+        if image.mode == "L":
+            sample = compression_sample(image)
+            predictor = min((1, 2, 11, 12, 15), key=lambda value: len(encode_pixels(sample, bits, value, level)))
     params = None
     if predictor != 1:
         params = (f"<< /Predictor {predictor} /Columns {image.width} "
                   f"/Colors {len(image.getbands())} /BitsPerComponent {bits} >>")
-    level = options.get("compress_level")
-    if predictor >= 10:
-        png_data = png_filtered_stream(image, predictor, level if level is not None else 0)
-        payload = png_data if level is not None else imagecodecs.lzw_encode(decompress(png_data))
-    else:
-        pixels = pdf_samples(image, bits, horizontal_difference=predictor == 2)
-        payload = compress(pixels, level) if level is not None else imagecodecs.lzw_encode(pixels)
-    return payload, params
+    return encode_pixels(image, bits, predictor, level), params
 
 
 def embed_pdf_image(page, path, options):
@@ -95,9 +111,11 @@ def embed_pdf_image(page, path, options):
         return
 
     with Image.open(path) as image:
-        bits = 16 if image.mode.startswith("I;16") else 8
-        if bits == 16:
-            document.xref_set_key(xref, "BitsPerComponent", "16")
+        bits = 16 if image.mode.startswith("I;16") else 1 if image.mode == "1" else 8
+        if bits != 8:
+            document.xref_set_key(xref, "BitsPerComponent", str(bits))
+        if image.mode in ("1", "L") or bits == 16:
+            document.xref_set_key(xref, "ColorSpace", "/DeviceGray")
         if mode in PDF_FAX_CODECS:
             codec = PDF_FAX_CODECS[mode]
             data = fax_data(image, codec)

@@ -16,7 +16,7 @@ from PIL import Image, ImageOps, TiffImagePlugin, UnidentifiedImageError
 import pillow_heif
 import pymupdf
 
-from formats import FORMATS, PDF_STREAM_MODES, export_options, save_page
+from formats import FORMATS, PDF_STREAM_MODES, SCAN_COLOR_MODES, export_options, save_page, scan_color
 from pdf_images import embed_pdf_image
 
 
@@ -43,6 +43,7 @@ class Job:
     render_dpi: int = DEFAULT_PDF_RENDER_DPI
     rotate_backs: bool = False
     overwrite_identity: tuple[int, int, int, int] | None = None
+    color_mode: str = SCAN_COLOR_MODES[0]
 
 
 def natural_key(path: Path):
@@ -88,13 +89,14 @@ def count_sides(path):
         return getattr(image, "n_frames", 1)
 
 
-def read_sides(path, render_dpi):
+def read_sides(path, render_dpi, *, grayscale_pdf=False):
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         with open_pdf(path) as pdf:
             for page in pdf:
-                pixmap = page.get_pixmap(dpi=render_dpi, colorspace=pymupdf.csRGB, alpha=False)
-                image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+                colorspace = pymupdf.csGRAY if grayscale_pdf else pymupdf.csRGB
+                pixmap = page.get_pixmap(dpi=render_dpi, colorspace=colorspace, alpha=False)
+                image = Image.frombytes("L" if grayscale_pdf else "RGB", (pixmap.width, pixmap.height), pixmap.samples)
                 image.info["dpi"] = (render_dpi, render_dpi)
                 yield image
     elif suffix == ".jxl":
@@ -108,7 +110,7 @@ def read_sides(path, render_dpi):
                 pixels = np.rint(pixels / 257).astype(np.uint8)
             elif np.issubdtype(pixels.dtype, np.floating):
                 pixels = np.rint(np.clip(pixels, 0, 1) * 255).astype(np.uint8)
-            image = Image.fromarray(pixels)
+            image = Image.fromarray(pixels != 0 if pixels.ndim == 2 and info["bitspersample"] == 1 else pixels)
             if info.get("iccprofile"):
                 image.info["icc_profile"] = info["iccprofile"]
             yield image
@@ -196,6 +198,8 @@ def validate_job(job):
         raise ValueError("请填写有效的输出名称。")
     if not 36 <= job.render_dpi <= 1200:
         raise ValueError("PDF 输入 DPI 须在 36–1200 之间。")
+    if job.color_mode not in SCAN_COLOR_MODES:
+        raise ValueError("不支持的灰阶处理方式。")
     return export_options(job.format_name, job.options)
 
 
@@ -273,7 +277,7 @@ def run_job(job, cancel=None, progress=None):
         for path, expected_count in zip(job.sources, counts):
             frame_index = 0
             try:
-                for image in read_sides(path, job.render_dpi):
+                for image in read_sides(path, job.render_dpi, grayscale_pdf=job.color_mode == SCAN_COLOR_MODES[2]):
                     check_cancelled(cancel)
                     frame_index += 1
                     if frame_index > expected_count:
@@ -289,7 +293,7 @@ def run_job(job, cancel=None, progress=None):
                             pages[number] = (part, half.size, dpi)
                         else:
                             part = output / (stem + extension)
-                        save_page(half, part, job.format_name, options, dpi)
+                        save_page(scan_color(half, job.color_mode), part, job.format_name, options, dpi)
                         advance(f"{path.name} · 扫描面 {side_index + 1}/{total_pages // 2} · 第 {number} 页")
                     side_index += 1
                 if frame_index != expected_count:

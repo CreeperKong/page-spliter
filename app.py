@@ -12,7 +12,7 @@ from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from booklet import (Cancelled, DEFAULT_PDF_RENDER_DPI, INPUT_EXTENSIONS, Job, existing_output_identity,
                      natural_key, output_path, output_suffix, run_job, validate_job)
-from formats import FORMATS, setting_enabled
+from formats import FORMATS, SCAN_COLOR_MODES, setting_enabled
 
 
 SHIFT_OR_CONTROL = 0x0001 | 0x0004  # Tk event.state modifier bits
@@ -36,6 +36,7 @@ class App:
         self.output_dir = tk.StringVar()
         self.name = tk.StringVar(value="拆分页")
         self.render_dpi = tk.StringVar(value=str(DEFAULT_PDF_RENDER_DPI))
+        self.color_mode = tk.StringVar(value=SCAN_COLOR_MODES[0])
         self.rotate_backs = tk.BooleanVar()
         self.status = tk.StringVar(value="请添加扫描文件，或将文件拖到左侧列表。")
         self.file_count = tk.StringVar()
@@ -136,6 +137,11 @@ class App:
                                        width=12, state="readonly")
         self.format_box.grid(row=2, column=1, sticky="w", pady=3)
         self.format_box.bind("<<ComboboxSelected>>", lambda _: self.show_settings())
+        ttk.Label(common, text="扫描色彩").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.color_box = ttk.Combobox(common, textvariable=self.color_mode, values=SCAN_COLOR_MODES,
+                                      width=18, state="readonly")
+        self.color_box.grid(row=3, column=1, columnspan=2, sticky="w", pady=3)
+        self.color_box.bind("<<ComboboxSelected>>", lambda _: self.update_settings())
 
         ttk.Separator(parent).pack(fill="x", pady=8)
         options = ttk.Frame(parent)
@@ -203,8 +209,11 @@ class App:
         name = self.format_name.get()
         values = self.option_values()
         self.update_output_name()
+        gray_only = self.color_mode.get() == SCAN_COLOR_MODES[2]
         for setting in FORMATS[name][1]:
             available = setting_enabled(name, setting, values)
+            if gray_only and setting.key in ("rgb", "subsampling", "mct"):
+                available = False
             widget = self.fields[setting.key]
             label = self.field_labels.get(setting.key)
             for element in (widget, label):
@@ -360,7 +369,8 @@ class App:
             except ValueError as exc:
                 raise ValueError("PDF 输入 DPI 须为整数。") from exc
             job = Job(tuple(self.files), Path(raw_dir).expanduser(), self.name.get().strip(),
-                      self.format_name.get(), self.option_values(), dpi, self.rotate_backs.get())
+                      self.format_name.get(), self.option_values(), dpi, self.rotate_backs.get(),
+                      color_mode=self.color_mode.get())
             options = validate_job(job)
             if options.get("combined"):
                 target = output_path(job, options)
@@ -387,6 +397,7 @@ class App:
                        self.browse_button, self.dpi_entry, self.rotate_check, self.start_button):
             widget.configure(state=state)
         self.format_box.configure(state="disabled" if busy else "readonly")
+        self.color_box.configure(state="disabled" if busy else "readonly")
         self.cancel_button.configure(state="normal" if busy else "disabled")
         self.open_button.configure(state="normal" if self.last_output and not busy else "disabled")
         self.update_settings()
